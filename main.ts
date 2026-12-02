@@ -1,8 +1,12 @@
 // Rubik's Cube solver: two-phase IDA* (Kociemba-style coordinates) with
 // runtime-generated move and pruning tables, plus a deterministic,
 // node-budgeted improvement pass that pushes solutions toward par.
-// Determinism: budgets are counted in search nodes only; the program never
-// reads the wall clock, so two runs on the same input are byte-identical.
+// Phase 1 is pruned by three tables (twist x slice, flip x slice and
+// twist x flip); the improvement pass enumerates phase-1 prefixes and
+// solves each endpoint's phase 2 exactly, on both the cube and its
+// inverse. Determinism: budgets are counted in search nodes only; the
+// program never reads the wall clock, so two runs on the same input are
+// byte-identical.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -207,15 +211,32 @@ function buildPruning(sizeA, sizeB, moveA, moveB, goalA, goalB, moves) {
 
 const ALL_MOVES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 const PHASE2_MOVES = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16]; // U,D any; R,F,L,B half only
+// Candidate moves after a given previous face (index prevFace+1; 0 = none),
+// with the search's skip rule baked in: on the same axis as the previous
+// face only the higher-numbered face may follow. Traversal order and node
+// counting are exactly as in a per-move skip test; this just hoists the
+// arithmetic out of the hot loops.
+function movesAfter(moves) {
+  const out = [moves];
+  for (let pf = 0; pf < 6; pf++) out.push(moves.filter(m => { const f = (m / 3) | 0; return !(f % 3 === pf % 3 && f <= pf); }));
+  return out;
+}
+const ALL_AFTER = movesAfter(ALL_MOVES);
+const P2_AFTER = movesAfter(PHASE2_MOVES);
 
 let T = null; // tables, built once
 function buildTables() {
   const mv = buildMoveTables();
   const prunTS = buildPruning(2187, 495, mv.twistMove, mv.sliceMove, 0, SLICE_GOAL, ALL_MOVES);
   const prunFS = buildPruning(2048, 495, mv.flipMove, mv.sliceMove, 0, SLICE_GOAL, ALL_MOVES);
+  // Twist x flip: pairs the two orientation coordinates, which the two
+  // slice tables each see only separately. Measured on 50 random cubes it
+  // prunes phase 1 hard enough to reach one phase-1 layer deeper at the
+  // same node budget (and cracked cubes the slice tables alone could not).
+  const prunTF = buildPruning(2187, 2048, mv.twistMove, mv.flipMove, 0, 0, ALL_MOVES);
   const prunCS = buildPruning(40320, 24, mv.cornerMove, mv.slicePermMove, 0, 0, PHASE2_MOVES);
   const prunES = buildPruning(40320, 24, mv.udEdgeMove, mv.slicePermMove, 0, 0, PHASE2_MOVES);
-  T = { ...mv, prunTS, prunFS, prunCS, prunES };
+  T = { ...mv, prunTS, prunFS, prunTF, prunCS, prunES };
 }
 
 // ---------------------------------------------------------------------------
@@ -229,12 +250,11 @@ function phase2DFS(cp, uep, sp, depth, prevFace, path) {
   if (est > depth) return false;
   if (est === 0) return true;
   if (depth === 0) return false;
-  for (const m of PHASE2_MOVES) {
-    const f = (m / 3) | 0;
-    if (prevFace >= 0 && f % 3 === prevFace % 3 && f <= prevFace) continue;
+  const cRow = cp * 18, eRow = uep * 18, sRow = sp * 18;
+  for (const m of P2_AFTER[prevFace + 1]) {
     if (++search.nodes > search.budget) { search.aborted = true; return false; }
     path.push(m);
-    if (phase2DFS(T.cornerMove[cp * 18 + m], T.udEdgeMove[uep * 18 + m], T.slicePermMove[sp * 18 + m], depth - 1, f, path)) return true;
+    if (phase2DFS(T.cornerMove[cRow + m], T.udEdgeMove[eRow + m], T.slicePermMove[sRow + m], depth - 1, (m / 3) | 0, path)) return true;
     path.pop();
     if (search.aborted) return false;
   }
@@ -262,16 +282,15 @@ function tryPhase2(cube, path, rem, out) {
 
 function phase1DFS(cube, tw, fl, sl, depthLeft, totalRem, prevFace, path, out) {
   if (search.aborted) return false;
-  const est = Math.max(T.prunTS[tw * 495 + sl], T.prunFS[fl * 495 + sl]);
+  const est = Math.max(T.prunTS[tw * 495 + sl], T.prunFS[fl * 495 + sl], T.prunTF[tw * 2048 + fl]);
   if (est > depthLeft) return false;
   if (est === 0) return tryPhase2(cube, path, totalRem, out);
   if (depthLeft === 0) return false;
-  for (let m = 0; m < 18; m++) {
-    const f = (m / 3) | 0;
-    if (prevFace >= 0 && f % 3 === prevFace % 3 && f <= prevFace) continue;
+  const tRow = tw * 18, fRow = fl * 18, sRow = sl * 18;
+  for (const m of ALL_AFTER[prevFace + 1]) {
     if (++search.nodes > search.budget) { search.aborted = true; return false; }
     path.push(m);
-    if (phase1DFS(cube, T.twistMove[tw * 18 + m], T.flipMove[fl * 18 + m], T.sliceMove[sl * 18 + m], depthLeft - 1, totalRem - 1, f, path, out)) return true;
+    if (phase1DFS(cube, T.twistMove[tRow + m], T.flipMove[fRow + m], T.sliceMove[sRow + m], depthLeft - 1, totalRem - 1, (m / 3) | 0, path, out)) return true;
     path.pop();
     if (search.aborted) return false;
   }
@@ -285,7 +304,7 @@ function phase1DFS(cube, tw, fl, sl, depthLeft, totalRem, prevFace, path, out) {
 function searchTotal(cube, maxLen, budget) {
   search.nodes = 0; search.budget = budget; search.aborted = false;
   const tw = twistCoord(cube.co), fl = flipCoord(cube.eo), sl = sliceCoord(cube.ep);
-  const est1 = Math.max(T.prunTS[tw * 495 + sl], T.prunFS[fl * 495 + sl]);
+  const est1 = Math.max(T.prunTS[tw * 495 + sl], T.prunFS[fl * 495 + sl], T.prunTF[tw * 2048 + fl]);
   const out = [];
   for (let d1 = est1; d1 <= Math.min(maxLen, 16); d1++) {
     out.length = 0;
@@ -330,15 +349,14 @@ function endpoint(cube, path) {
 
 function phase1Enum(cube, tw, fl, sl, depthLeft, prevFace, path) {
   if (search.aborted) return;
-  const est = Math.max(T.prunTS[tw * 495 + sl], T.prunFS[fl * 495 + sl]);
+  const est = Math.max(T.prunTS[tw * 495 + sl], T.prunFS[fl * 495 + sl], T.prunTF[tw * 2048 + fl]);
   if (est > depthLeft) return;
   if (depthLeft === 0) { if (est === 0) endpoint(cube, path); return; }
-  for (let m = 0; m < 18; m++) {
-    const f = (m / 3) | 0;
-    if (prevFace >= 0 && f % 3 === prevFace % 3 && f <= prevFace) continue;
+  const tRow = tw * 18, fRow = fl * 18, sRow = sl * 18;
+  for (const m of ALL_AFTER[prevFace + 1]) {
     if (++search.nodes > search.budget) { search.aborted = true; return; }
     path.push(m);
-    phase1Enum(cube, T.twistMove[tw * 18 + m], T.flipMove[fl * 18 + m], T.sliceMove[sl * 18 + m], depthLeft - 1, f, path);
+    phase1Enum(cube, T.twistMove[tRow + m], T.flipMove[fRow + m], T.sliceMove[sRow + m], depthLeft - 1, (m / 3) | 0, path);
     path.pop();
     if (search.aborted) return;
   }
@@ -348,7 +366,7 @@ function improve(cube, budget, startBest, capLen) {
   optBest = startBest; optBestLen = startBest ? startBest.length : capLen;
   search.nodes = 0; search.budget = budget; search.aborted = false;
   const tw = twistCoord(cube.co), fl = flipCoord(cube.eo), sl = sliceCoord(cube.ep);
-  const est1 = Math.max(T.prunTS[tw * 495 + sl], T.prunFS[fl * 495 + sl]);
+  const est1 = Math.max(T.prunTS[tw * 495 + sl], T.prunFS[fl * 495 + sl], T.prunTF[tw * 2048 + fl]);
   for (let d1 = est1; d1 <= 16 && d1 < optBestLen; d1++) {
     phase1Enum(cube, tw, fl, sl, d1, -1, []);
     if (search.aborted) break;
@@ -357,12 +375,14 @@ function improve(cube, budget, startBest, capLen) {
 }
 
 // ---------------------------------------------------------------------------
-// Search variants: the same tables serve the cube, its inverse, and two
-// axis-rotated views (colour relabellings by proper cube rotations). Each
-// variant decomposes differently, so the best total over variants is usually
-// shorter than any single view. Every candidate is verified against the
-// original cube before it is accepted, so a variant can never corrupt the
-// answer.
+// Search variants: the same tables serve the cube and its inverse. The
+// inverse decomposes differently, so the best total over the two views is
+// usually shorter than either alone. (Axis-rotated colour-relabelling
+// views were also tried: across 50 measured cubes at three budget levels
+// they never once produced the winning solution, so their nodes are spent
+// on the two productive views instead.) Every candidate is verified
+// against the original cube before it is accepted, so a variant can never
+// corrupt the answer.
 // ---------------------------------------------------------------------------
 function isSolvedCube(cube) {
   for (let i = 0; i < 8; i++) if (cube.cp[i] !== i || cube.co[i] !== 0) return false;
@@ -390,23 +410,9 @@ function invertSolution(moves) {
   return out;
 }
 
-// Face relabellings (old face -> new face, order U R F D L B): rotations
-// about the F-B axis and about the R-L axis.
-const RHO_A = [1, 3, 2, 4, 0, 5];
-const RHO_B = [2, 1, 3, 5, 4, 0];
-function invertPerm(p) { const q = new Array(p.length); for (let i = 0; i < p.length; i++) q[p[i]] = i; return q; }
-function recolor(facelets, rho) {
-  let out = '';
-  for (const ch of facelets) out += FACES[rho[FACES.indexOf(ch)]];
-  return out;
-}
-function mapSolutionFaces(moves, faceMap) {
-  return moves.map(m => faceMap[(m / 3) | 0] * 3 + (m % 3));
-}
-
 const QUICK_BUDGET = 1500000;
-const IMPROVE_NODES = 6000000;
-const VARIANT_NODES = 3500000;
+const IMPROVE_NODES = 22000000;
+const VARIANT_NODES = 9000000;
 
 function solveCube(cube, facelets) {
   let best = searchTotal(cube, 22, QUICK_BUDGET);
@@ -421,17 +427,6 @@ function solveCube(cube, facelets) {
   if (invBest) {
     const mapped = invertSolution(invBest);
     if (mapped.length < best.length && verifies(cube, mapped)) best = mapped;
-  }
-
-  // Axis-rotated views via colour relabelling.
-  for (const rho of [RHO_A, RHO_B]) {
-    const vcube = parseFacelets(recolor(facelets, rho));
-    const vBest = improve(vcube, VARIANT_NODES, null, best.length);
-    if (!vBest) continue;
-    for (const faceMap of [invertPerm(rho), rho]) {
-      const mapped = mapSolutionFaces(vBest, faceMap);
-      if (mapped.length < best.length && verifies(cube, mapped)) { best = mapped; break; }
-    }
   }
   return best;
 }
